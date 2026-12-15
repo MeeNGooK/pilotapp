@@ -50,9 +50,11 @@ public class ScanService extends Service {
     private volatile boolean timedOut;
     private boolean deep;
     private SQLiteDatabase cache;
-    private int phase, done, total, libraryCount, decoded, reused, unreadable;
+    private int phase = 1;
+    private int done, total, libraryCount, decoded, reused, unreadable;
     private long compared, lastUpdate;
     private String file = "";
+    private String frameStep = "";
     private String stage = "미디어 목록 읽기";
 
     static void pause() {
@@ -124,7 +126,7 @@ public class ScanService extends Service {
 
     private String stageProgress() {
         return phase + "/" + (deep ? 5 : 4) + "  " + stage
-            + (total == 0 ? "" : "  " + done + "/" + total);
+            + (total == 0 ? "" : "  " + done + "/" + total) + frameStep;
     }
 
     private String detail() {
@@ -154,6 +156,7 @@ public class ScanService extends Service {
         done = 0;
         total = items;
         file = "";
+        frameStep = "";
         publish();
     }
 
@@ -202,7 +205,10 @@ public class ScanService extends Service {
     }
 
     private void runScan() {
+        PowerManager power = getSystemService(PowerManager.class);
+        PowerManager.WakeLock cpu = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VideoDuplicates:scan");
         try (SQLiteDatabase database = openOrCreateDatabase("fingerprints_v1.db", MODE_PRIVATE, null)) {
+            cpu.acquire();
             cache = database;
             cache.execSQL("CREATE TABLE IF NOT EXISTS fingerprints (file TEXT, kind TEXT, value BLOB, PRIMARY KEY(file, kind))");
             stage(1, "미디어 목록 읽기", 0);
@@ -277,6 +283,8 @@ public class ScanService extends Service {
         } catch (Exception error) {
             finish("검사가 중단됐습니다. 동영상 접근 권한을 확인하고 다시 시도하세요.", true, null);
             android.util.Log.w("VideoDuplicateScan", "Scan interrupted by error", error);
+        } finally {
+            if (cpu.isHeld()) cpu.release();
         }
     }
 
@@ -458,6 +466,8 @@ public class ScanService extends Service {
             return video.frames[index] = saved;
         }
         decoded++;
+        file = video.name == null ? "" : video.name;
+        frameStep = index == 0 ? " · 시작 장면" : index == 1 ? " · 중간 장면" : " · 끝쪽 장면";
         publishIfDue();
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
         try {

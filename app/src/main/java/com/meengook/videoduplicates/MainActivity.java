@@ -14,6 +14,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.provider.MediaStore;
 import android.database.Cursor;
 import android.util.Size;
@@ -29,6 +30,9 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.io.InputStream;
+import java.io.FileInputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -51,8 +55,12 @@ public class MainActivity extends Activity {
     private TextView status;
     private LinearLayout results;
     private Button scanButton;
+    private Button deepButton;
+    private Button cancelButton;
     private Button trashButton;
     private boolean busy;
+    private boolean lastDeep;
+    private volatile boolean cancelRequested;
 
     static class Video {
         Uri uri;
@@ -90,8 +98,13 @@ public class MainActivity extends Activity {
         root.addView(title);
         status = text("동영상 접근 권한을 허용한 후 검사하세요.", 14);
         root.addView(status);
-        scanButton = button("동영상 검사", v -> startScan());
+        scanButton = button("빠른 검사 · 파일이 완전히 같은 경우", v -> startScan(false));
         root.addView(scanButton);
+        deepButton = button("정밀 검사 · 영상 내용도 비교", v -> startScan(true));
+        root.addView(deepButton);
+        cancelButton = button("검사 중지", v -> { cancelRequested = true; status.setText("현재 파일 처리 후 중지합니다…"); });
+        cancelButton.setVisibility(View.GONE);
+        root.addView(cancelButton);
         trashButton = button("선택한 파일 휴지통으로 이동", v -> confirmTrash());
         trashButton.setEnabled(false);
         root.addView(trashButton);
@@ -148,21 +161,43 @@ public class MainActivity extends Activity {
 
     private void update(String message) { main.post(() -> status.setText(message)); }
 
-    private void startScan() {
+    private void startScan(boolean deep) {
         if (busy) return;
         if (!canRead()) { requestVideoAccess(); return; }
-        busy = true; scanButton.setEnabled(false); trashButton.setEnabled(false);
+        lastDeep = deep;
+        cancelRequested = false;
+        busy = true; scanButton.setEnabled(false); deepButton.setEnabled(false);
+        cancelButton.setVisibility(View.VISIBLE); trashButton.setEnabled(false);
         selected.clear(); groups.clear(); results.removeAllViews();
         worker.execute(() -> {
             try {
                 List<Video> videos = queryVideos();
-                update(videos.size() + "개 영상 확인 중 · 같은 파일 검사");
+                checkCancel();
+                update(videos.size() + "개 영상 · 용량별 후보 확인");
                 Map<Long, List<Video>> bySize = new HashMap<>();
                 for (Video video : videos) bySize.computeIfAbsent(video.bytes, k -> new ArrayList<>()).add(video);
+                Map<Video, String> heads = new HashMap<>();
+                int bucket = 0;
+                for (List<Video> sameSize : bySize.values()) {
+                    checkCancel();
+                    if (sameSize.size() < 2) continue;
+                    boolean canSkip = true;
+                    Map<String, Integer> counts = new HashMap<>();
+                    for (Video v : sameSize) {
+                        String head = partialHash(v);
+                        if (head == null) canSkip = false;
+                        heads.put(v, head);
+                        if (head != null) counts.merge(head, 1, Integer::sum);
+                    }
+                    for (Video v : sameSize) {
+                        checkCancel();
+                        if (!canSkip || counts.get(heads.get(v)) > 1) v.hash = sha256(v.uri);
+                    }
+                    if (++bucket % 5 == 0) update("완전 동일 검사 · 같은 용량 그룹 " + bucket + "개 확인");
+                }
                 Map<String, Group> exact = new HashMap<>();
                 List<Group> candidates = new ArrayList<>();
                 for (Video video : videos) {
-                    if (bySize.get(video.bytes).size() > 1) video.hash = sha256(video.uri);
                     Group group = video.hash == null ? null : exact.get(video.hash);
                     if (group == null) {
                         group = new Group(video);
@@ -171,14 +206,15 @@ public class MainActivity extends Activity {
                     } else group.videos.add(video);
                 }
                 candidates.sort(Comparator.comparingLong(g -> g.keep.durationMs));
-                update("같은 영상 검사 중 · 후보 " + candidates.size() + "개");
+                if (deep) update("유사 영상 검사 · 후보 " + candidates.size() + "개");
                 // Check each candidate against one representative of each existing group.
                 // Never infer A~C merely because A~B and B~C.
                 List<Group> merged = new ArrayList<>();
                 for (int i = 0; i < candidates.size(); i++) {
+                    checkCancel();
                     Group incoming = candidates.get(i);
                     Group match = null;
-                    for (int j = merged.size() - 1; j >= 0; j--) {
+                    for (int j = merged.size() - 1; deep && j >= 0; j--) {
                         Group existing = merged.get(j);
                         if (incoming.keep.durationMs - existing.keep.durationMs > 1500) break;
                         if (similar(existing.keep, incoming.keep)) { match = existing; break; }
@@ -188,9 +224,10 @@ public class MainActivity extends Activity {
                         match.videos.addAll(incoming.videos);
                         match.exact = false;
                     }
-                    if (i % 8 == 0) update("같은 영상 검사 중 · " + (i + 1) + "/" + candidates.size());
+                    if (deep && i % 8 == 0) update("유사 영상 검사 · " + (i + 1) + "/" + candidates.size());
                 }
                 for (Group group : merged) {
+                    checkCancel();
                     if (group.videos.size() < 2) continue;
                     for (Video v : group.videos) inspect(v);
                     group.keep = group.videos.stream().max(Comparator
@@ -203,15 +240,48 @@ public class MainActivity extends Activity {
                     for (Group group : groups) for (Video v : group.videos)
                         if (v != group.keep) selected.add(v.uri);
                     busy = false; scanButton.setEnabled(true);
+                    deepButton.setEnabled(true); cancelButton.setVisibility(View.GONE);
                     render();
+                });
+            } catch (InterruptedException e) {
+                main.post(() -> {
+                    busy = false; scanButton.setEnabled(true); deepButton.setEnabled(true);
+                    cancelButton.setVisibility(View.GONE);
+                    status.setText("검사를 중지했습니다. 결과는 저장하지 않았습니다.");
                 });
             } catch (Exception e) {
                 main.post(() -> {
-                    busy = false; scanButton.setEnabled(true);
+                    busy = false; scanButton.setEnabled(true); deepButton.setEnabled(true);
+                    cancelButton.setVisibility(View.GONE);
                     status.setText("검사 실패: " + e.getClass().getSimpleName() + ": " + e.getMessage());
                 });
             }
         });
+    }
+
+    private void checkCancel() throws InterruptedException {
+        if (cancelRequested || Thread.currentThread().isInterrupted()) throw new InterruptedException();
+    }
+
+    // Exact duplicates always share both sampled regions. A unique sample in a
+    // same-size bucket therefore does not need a full-file read.
+    private String partialHash(Video video) {
+        try (ParcelFileDescriptor fd = getContentResolver().openFileDescriptor(video.uri, "r")) {
+            if (fd == null) return null;
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            try (FileInputStream stream = new FileInputStream(fd.getFileDescriptor())) {
+                FileChannel channel = stream.getChannel();
+                if (channel.size() != video.bytes) return null;
+                byte[] bytes = new byte[64 * 1024];
+                for (long offset : new long[]{0, Math.max(0, video.bytes - bytes.length)}) {
+                    channel.position(offset);
+                    ByteBuffer buffer = ByteBuffer.wrap(bytes);
+                    while (buffer.hasRemaining() && channel.read(buffer) > 0) { }
+                    md.update(bytes, 0, buffer.position());
+                }
+                return hex(md.digest());
+            }
+        } catch (Exception e) { return null; }
     }
 
     private List<Video> queryVideos() {
@@ -240,11 +310,18 @@ public class MainActivity extends Activity {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             byte[] buffer = new byte[128 * 1024];
             int count;
-            while ((count = input.read(buffer)) != -1) md.update(buffer, 0, count);
-            StringBuilder hex = new StringBuilder();
-            for (byte b : md.digest()) hex.append(String.format(Locale.US, "%02x", b & 255));
-            return hex.toString();
+            while ((count = input.read(buffer)) != -1) {
+                if (cancelRequested) return null;
+                md.update(buffer, 0, count);
+            }
+            return hex(md.digest());
         } catch (Exception e) { return null; }
+    }
+
+    private String hex(byte[] digest) {
+        StringBuilder hex = new StringBuilder();
+        for (byte b : digest) hex.append(String.format(Locale.US, "%02x", b & 255));
+        return hex.toString();
     }
 
     private boolean similar(Video a, Video b) {
@@ -268,6 +345,7 @@ public class MainActivity extends Activity {
         try {
             retriever.setDataSource(this, video.uri);
             for (int i = 0; i < 5; i++) {
+                if (cancelRequested) break;
                 long us = video.durationMs * (i * 2L + 1) * 1000 / 10;
                 Bitmap bitmap = retriever.getScaledFrameAtTime(us,
                     MediaMetadataRetriever.OPTION_CLOSEST, 9, 8);
@@ -437,7 +515,7 @@ public class MainActivity extends Activity {
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == TRASH_REQUEST) {
-            if (resultCode == RESULT_OK) startScan();
+            if (resultCode == RESULT_OK) startScan(lastDeep);
             else status.setText("휴지통 이동이 취소되었습니다. 선택 항목을 다시 확인하세요.");
         }
     }

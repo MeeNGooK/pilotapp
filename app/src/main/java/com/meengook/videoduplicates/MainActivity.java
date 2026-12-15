@@ -75,6 +75,7 @@ public class MainActivity extends Activity {
         String audio = "?";
         String hash;
         byte[][] frames;
+        boolean[] frameAttempted;
         Video(Uri uri, String name, String folder, long bytes, long durationMs, int width, int height, long modifiedSeconds) {
             this.uri = uri; this.name = name; this.folder = folder; this.bytes = bytes;
             this.durationMs = durationMs; this.width = width; this.height = height;
@@ -326,44 +327,48 @@ public class MainActivity extends Activity {
 
     private boolean similar(Video a, Video b) {
         if (a.durationMs < 3000 || b.durationMs < 3000) return false;
-        if (a.frames == null) a.frames = sample(a);
-        if (b.frames == null) b.frames = sample(b);
-        int usable = 0, matches = 0;
-        for (int i = 0; i < 5; i++) {
-            byte[] x = a.frames[i], y = b.frames[i];
-            if (x == null || y == null) continue;
-            if (variance(x) < 50 || variance(y) < 50) continue;
-            usable++;
-            if (distance(x, y) <= 11) matches++;
+        int matched = 0;
+        // Decode in order of cost: first frame, middle, then near the end.
+        // Stop as soon as an informative frame differs.
+        for (int i = 0; i < 3; i++) {
+            byte[] x = frameAt(a, i), y = frameAt(b, i);
+            if (x == null || y == null || variance(x) < 50 || variance(y) < 50) continue;
+            if (distance(x, y) > 11) return false;
+            matched++;
         }
-        return usable >= 4 && matches >= 4;
+        // Uniform/black frames do not count as evidence of duplication.
+        return matched >= 2;
     }
 
-    private byte[][] sample(Video video) {
-        byte[][] frames = new byte[5][];
+    private byte[] frameAt(Video video, int index) {
+        if (video.frames == null) {
+            video.frames = new byte[3][];
+            video.frameAttempted = new boolean[3];
+        }
+        if (video.frameAttempted[index]) return video.frames[index];
+        video.frameAttempted[index] = true;
+        if (cancelRequested) return null;
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
         try {
             retriever.setDataSource(this, video.uri);
-            for (int i = 0; i < 5; i++) {
-                if (cancelRequested) break;
-                long us = video.durationMs * (i * 2L + 1) * 1000 / 10;
-                Bitmap bitmap = retriever.getScaledFrameAtTime(us,
-                    MediaMetadataRetriever.OPTION_CLOSEST, 9, 8);
-                if (bitmap == null) continue;
-                Bitmap normalized = Bitmap.createScaledBitmap(bitmap, 9, 8, true);
-                byte[] luma = new byte[64];
-                for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) {
-                    int pixel = normalized.getPixel(x, y);
-                    luma[y * 8 + x] = (byte) (((pixel >> 16 & 255) * 299
-                        + (pixel >> 8 & 255) * 587 + (pixel & 255) * 114) / 1000);
-                }
-                if (normalized != bitmap) normalized.recycle();
-                bitmap.recycle();
-                frames[i] = luma;
+            long us = index == 0 ? 0 : video.durationMs * (index == 1 ? 5L : 9L) * 100;
+            Bitmap bitmap = retriever.getScaledFrameAtTime(us,
+                index == 0 ? MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                    : MediaMetadataRetriever.OPTION_CLOSEST, 9, 8);
+            if (bitmap == null) return null;
+            Bitmap normalized = Bitmap.createScaledBitmap(bitmap, 9, 8, true);
+            byte[] luma = new byte[64];
+            for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) {
+                int pixel = normalized.getPixel(x, y);
+                luma[y * 8 + x] = (byte) (((pixel >> 16 & 255) * 299
+                    + (pixel >> 8 & 255) * 587 + (pixel & 255) * 114) / 1000);
             }
+            if (normalized != bitmap) normalized.recycle();
+            bitmap.recycle();
+            video.frames[index] = luma;
         } catch (Exception ignored) { /* A damaged video should never be auto-matched. */ }
         finally { try { retriever.release(); } catch (Exception ignored) { } }
-        return frames;
+        return video.frames[index];
     }
 
     private void inspect(Video video) {

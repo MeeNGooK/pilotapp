@@ -284,7 +284,7 @@ public class MainActivity extends Activity {
                 frames[i] = luma;
             }
         } catch (Exception ignored) { /* A damaged video should never be auto-matched. */ }
-        finally { retriever.release(); }
+        finally { try { retriever.release(); } catch (Exception ignored) { } }
         return frames;
     }
 
@@ -297,7 +297,7 @@ public class MainActivity extends Activity {
             String audio = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO);
             video.audio = "yes".equalsIgnoreCase(audio) ? "있음" : "없음/미확인";
         } catch (Exception ignored) { /* Unreadable metadata stays unknown. */ }
-        finally { retriever.release(); }
+        finally { try { retriever.release(); } catch (Exception ignored) { } }
     }
 
     private int variance(byte[] a) {

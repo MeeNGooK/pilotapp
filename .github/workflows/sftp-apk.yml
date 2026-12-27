@@ -26,8 +26,15 @@ jobs:
           gradle-version: '8.11.1'
       - run: gradle --no-daemon :app:assembleDebug
         working-directory: sftp-explorer
+      - name: Verify package and signatures
+        run: |
+          APK=sftp-explorer/app/build/outputs/apk/debug/app-debug.apk
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          "$BT/aapt" dump badging "$APK"
+          "$BT/zipalign" -c -v 4 "$APK"
+          "$BT/apksigner" verify --verbose --print-certs "$APK"
       - uses: actions/upload-artifact@v4
         with:
-          name: sftp-explorer-apk
+          name: sftp-explorer-v0.1.1-apk
           path: sftp-explorer/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error

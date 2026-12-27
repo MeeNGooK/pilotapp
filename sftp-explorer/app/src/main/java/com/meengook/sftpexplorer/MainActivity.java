@@ -1,4 +1,4 @@
-package kr.local.sftpexplorer;
+package com.meengook.sftpexplorer;
 import android.app.*;
 import android.os.*;
 import android.content.*;
